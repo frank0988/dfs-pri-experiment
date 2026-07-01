@@ -17,6 +17,12 @@ struct bench_result {
 	uint64_t detections;
 };
 
+struct bench_case {
+	const char *name;
+	bool extracted;
+	enum km_detector_variant km_variant;
+};
+
 static const struct radar_detector_specs *all_spec_sets[] = {
 	dfs_etsi_specs,
 	dfs_fcc_specs,
@@ -27,6 +33,14 @@ static const size_t all_spec_counts[] = {
 	ARRAY_SIZE(dfs_etsi_specs),
 	ARRAY_SIZE(dfs_fcc_specs),
 	ARRAY_SIZE(dfs_jp_specs),
+};
+
+static const struct bench_case bench_cases[] = {
+	{ "kernel-list-model", false, KM_DETECTOR_BASELINE },
+	{ "kernel-list-target-match", false, KM_DETECTOR_TARGET_WHILE },
+	{ "kernel-list-target-skip", false, KM_DETECTOR_TARGET_SKIP },
+	{ "kernel-list-reciprocal", false, KM_DETECTOR_RECIPROCAL },
+	{ "extracted-ring", true, KM_DETECTOR_BASELINE },
 };
 
 static uint8_t valid_width(const struct radar_detector_specs *rs)
@@ -78,8 +92,10 @@ static void add_stats(struct detector_perf_stats *dst,
 	dst->detection_seq_iters += src->detection_seq_iters;
 	dst->multiple_calls += src->multiple_calls;
 	dst->multiple_divisions += src->multiple_divisions;
+	dst->reciprocal_divides += src->reciprocal_divides;
 	dst->target_match_checks += src->target_match_checks;
 	dst->target_match_advances += src->target_match_advances;
+	dst->target_skip_divisions += src->target_skip_divisions;
 	dst->seq_created += src->seq_created;
 	dst->seq_deleted += src->seq_deleted;
 	dst->allocations += src->allocations;
@@ -174,10 +190,10 @@ static size_t make_wrap_trace(const struct radar_detector_specs *rs,
 
 static void run_km_trace(const struct radar_detector_specs *rs,
 			 const struct pulse_event *events, size_t count,
-			 struct bench_result *result, bool optimized)
+			 struct bench_result *result,
+			 enum km_detector_variant variant)
 {
-	struct km_detector *de = optimized ? km_opt_detector_create(rs) :
-					     km_detector_create(rs);
+	struct km_detector *de = km_detector_create_variant(rs, variant);
 	struct detector_perf_stats stats;
 	size_t i;
 
@@ -221,7 +237,7 @@ static void run_ex_trace(const struct radar_detector_specs *rs,
 	ex_detector_destroy(de);
 }
 
-static void run_all_traces(bool extracted, bool optimized,
+static void run_all_traces(const struct bench_case *bench_case,
 			   unsigned int repeats,
 			   struct bench_result *result)
 {
@@ -243,35 +259,35 @@ static void run_all_traces(bool extracted, bool optimized,
 
 				count = make_regular_trace(&specs[i], events,
 							   ARRAY_SIZE(events));
-				if (extracted)
+				if (bench_case->extracted)
 					run_ex_trace(&specs[i], events, count, result);
 				else
 					run_km_trace(&specs[i], events, count,
-						     result, optimized);
+						     result, bench_case->km_variant);
 
 				count = make_invalid_filter_trace(&specs[i], events,
 								  ARRAY_SIZE(events));
-				if (extracted)
+				if (bench_case->extracted)
 					run_ex_trace(&specs[i], events, count, result);
 				else
 					run_km_trace(&specs[i], events, count,
-						     result, optimized);
+						     result, bench_case->km_variant);
 
 				count = make_noise_trace(&specs[i], i, events,
 							 ARRAY_SIZE(events));
-				if (extracted)
+				if (bench_case->extracted)
 					run_ex_trace(&specs[i], events, count, result);
 				else
 					run_km_trace(&specs[i], events, count,
-						     result, optimized);
+						     result, bench_case->km_variant);
 
 				count = make_wrap_trace(&specs[i], events,
 							ARRAY_SIZE(events));
-				if (extracted)
+				if (bench_case->extracted)
 					run_ex_trace(&specs[i], events, count, result);
 				else
 					run_km_trace(&specs[i], events, count,
-						     result, optimized);
+						     result, bench_case->km_variant);
 			}
 		}
 	}
@@ -309,23 +325,35 @@ static void print_stats(const char *name, const struct bench_result *result)
 	printf("  scans: create_outer=%" PRIu64 " create_inner=%" PRIu64 " existing_seq=%" PRIu64 " detection_seq=%" PRIu64 "\n",
 	       s->create_outer_iters, s->create_inner_iters,
 	       s->existing_seq_iters, s->detection_seq_iters);
-	printf("  multiple: calls=%" PRIu64 " divisions=%" PRIu64 " target_checks=%" PRIu64 " target_advances=%" PRIu64 "\n",
+	printf("  multiple: calls=%" PRIu64 " divisions=%" PRIu64 " reciprocal=%" PRIu64 " target_checks=%" PRIu64 " target_advances=%" PRIu64 " target_skip_divisions=%" PRIu64 "\n",
 	       s->multiple_calls, s->multiple_divisions,
-	       s->target_match_checks, s->target_match_advances);
+	       s->reciprocal_divides, s->target_match_checks,
+	       s->target_match_advances, s->target_skip_divisions);
 	printf("  sequences: created=%" PRIu64 " deleted=%" PRIu64 " resets=%" PRIu64 "\n",
 	       s->seq_created, s->seq_deleted, s->resets);
 	printf("  userspace_alloc_model: allocations=%" PRIu64 " frees=%" PRIu64 "\n",
 	       s->allocations, s->frees);
 }
 
+static const struct bench_case *find_bench_case(const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(bench_cases); i++) {
+		if (strcmp(name, bench_cases[i].name) == 0)
+			return &bench_cases[i];
+	}
+
+	return NULL;
+}
+
 int main(int argc, char **argv)
 {
-	struct bench_result km = {};
-	struct bench_result opt = {};
-	struct bench_result ex = {};
+	struct bench_result results[ARRAY_SIZE(bench_cases)] = {};
+	const struct bench_case *single = NULL;
 	unsigned int repeats = 200;
 	double km_ns;
-	double ex_ns;
+	size_t i;
 
 	if (argc > 1) {
 		repeats = (unsigned int)strtoul(argv[1], NULL, 0);
@@ -333,23 +361,41 @@ int main(int argc, char **argv)
 			repeats = 1;
 	}
 
+	if (argc > 2) {
+		single = find_bench_case(argv[2]);
+		if (!single) {
+			fprintf(stderr, "unknown benchmark case: %s\n", argv[2]);
+			fprintf(stderr, "available cases:\n");
+			for (i = 0; i < ARRAY_SIZE(bench_cases); i++)
+				fprintf(stderr, "  %s\n", bench_cases[i].name);
+			return EXIT_FAILURE;
+		}
+	}
+
 	printf("benchmark repeats=%u\n", repeats);
-	run_all_traces(false, false, repeats, &km);
-	run_all_traces(false, true, repeats, &opt);
-	run_all_traces(true, false, repeats, &ex);
+	if (single) {
+		struct bench_result result = {};
 
-	print_stats("kernel-list-model", &km);
-	print_stats("kernel-list-target-match", &opt);
-	print_stats("extracted-ring", &ex);
+		run_all_traces(single, repeats, &result);
+		print_stats(single->name, &result);
+		return EXIT_SUCCESS;
+	}
 
-	km_ns = ns_per_pulse(&km);
-	ex_ns = ns_per_pulse(&ex);
+	for (i = 0; i < ARRAY_SIZE(bench_cases); i++)
+		run_all_traces(&bench_cases[i], repeats, &results[i]);
+
+	for (i = 0; i < ARRAY_SIZE(bench_cases); i++)
+		print_stats(bench_cases[i].name, &results[i]);
+
+	km_ns = ns_per_pulse(&results[0]);
 	printf("comparison\n");
-	printf("  target_match_delta=%.2f%% speedup=%.2fx\n",
-	       pct_delta(km_ns, ns_per_pulse(&opt)),
-	       ns_per_pulse(&opt) ? km_ns / ns_per_pulse(&opt) : 0.0);
-	printf("  ring_delta=%.2f%% speedup=%.2fx\n",
-	       pct_delta(km_ns, ex_ns), ex_ns ? km_ns / ex_ns : 0.0);
+	for (i = 1; i < ARRAY_SIZE(bench_cases); i++) {
+		double ns = ns_per_pulse(&results[i]);
+
+		printf("  %s_delta=%.2f%% speedup=%.2fx\n",
+		       bench_cases[i].name, pct_delta(km_ns, ns),
+		       ns ? km_ns / ns : 0.0);
+	}
 	printf("  scan counters should match; queue/storage counters explain container cost.\n");
 	printf("  userspace allocation delta is a proxy only; the kernel source uses a pool.\n");
 

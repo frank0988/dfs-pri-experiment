@@ -74,8 +74,10 @@ struct detector_perf_stats {
 	uint64_t detection_seq_iters;
 	uint64_t multiple_calls;
 	uint64_t multiple_divisions;
+	uint64_t reciprocal_divides;
 	uint64_t target_match_checks;
 	uint64_t target_match_advances;
+	uint64_t target_skip_divisions;
 	uint64_t seq_created;
 	uint64_t seq_deleted;
 	uint64_t allocations;

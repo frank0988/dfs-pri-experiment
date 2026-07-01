@@ -31,6 +31,21 @@ static const char *all_spec_names[] = {
 	"JP",
 };
 
+enum {
+	KM_BASELINE_INDEX,
+	KM_TARGET_WHILE_INDEX,
+	KM_TARGET_SKIP_INDEX,
+	KM_RECIPROCAL_INDEX,
+	KM_VARIANT_COUNT,
+};
+
+static const char *km_variant_names[] = {
+	"kernel-list-model",
+	"kernel-list-target-match",
+	"kernel-list-target-skip",
+	"kernel-list-reciprocal",
+};
+
 static uint8_t valid_width(const struct radar_detector_specs *rs)
 {
 	return rs->width_min;
@@ -70,14 +85,17 @@ static int cmp_snapshot(const struct detector_snapshot *a,
 }
 
 static void dump_mismatch(const char *trace_name, size_t step,
-			  const struct detector_snapshot *km,
-			  const struct detector_snapshot *ex)
+			  const char *ref_name, const char *other_name,
+			  const struct detector_snapshot *ref,
+			  const struct detector_snapshot *other)
 {
 	fprintf(stderr, "mismatch in %s at step %zu\n", trace_name, step);
-	fprintf(stderr, "  kernel: last=%llu pulses=%u seqs=%u\n",
-		(unsigned long long)km->last_ts, km->pulse_count, km->seq_count);
-	fprintf(stderr, "  extract: last=%llu pulses=%u seqs=%u\n",
-		(unsigned long long)ex->last_ts, ex->pulse_count, ex->seq_count);
+	fprintf(stderr, "  %s: last=%llu pulses=%u seqs=%u\n",
+		ref_name, (unsigned long long)ref->last_ts,
+		ref->pulse_count, ref->seq_count);
+	fprintf(stderr, "  %s: last=%llu pulses=%u seqs=%u\n",
+		other_name, (unsigned long long)other->last_ts,
+		other->pulse_count, other->seq_count);
 }
 
 static int run_trace(const char *trace_name,
@@ -85,73 +103,124 @@ static int run_trace(const char *trace_name,
 		     const struct pulse_event *events, size_t event_count,
 		     struct test_stats *stats)
 {
-	struct km_detector *km = km_detector_create(rs);
-	struct km_detector *opt = km_opt_detector_create(rs);
+	struct km_detector *km[KM_VARIANT_COUNT];
 	struct ex_detector *ex = ex_detector_create(rs);
 	size_t i;
+	size_t v;
 	int ret = 1;
 
-	if (!km || !opt || !ex) {
+	km[KM_BASELINE_INDEX] = km_detector_create(rs);
+	km[KM_TARGET_WHILE_INDEX] = km_opt_detector_create(rs);
+	km[KM_TARGET_SKIP_INDEX] = km_target_skip_detector_create(rs);
+	km[KM_RECIPROCAL_INDEX] = km_reciprocal_detector_create(rs);
+
+	if (!ex) {
 		fprintf(stderr, "failed to allocate detectors for %s\n", trace_name);
 		goto out;
+	}
+	for (v = 0; v < KM_VARIANT_COUNT; v++) {
+		if (!km[v]) {
+			fprintf(stderr, "failed to allocate %s for %s\n",
+				km_variant_names[v], trace_name);
+			goto out;
+		}
 	}
 
 	stats->traces++;
 
 	for (i = 0; i < event_count; i++) {
-		struct pri_sequence_view km_detected;
-		struct pri_sequence_view opt_detected;
+		struct pri_sequence_view km_detected[KM_VARIANT_COUNT];
 		struct pri_sequence_view ex_detected;
-		struct detector_snapshot km_snapshot;
-		struct detector_snapshot opt_snapshot;
+		struct detector_snapshot km_snapshot[KM_VARIANT_COUNT];
 		struct detector_snapshot ex_snapshot;
-		bool km_hit;
-		bool opt_hit;
+		bool km_hit[KM_VARIANT_COUNT];
 		bool ex_hit;
 
-		km_hit = km_detector_add_pulse(km, &events[i], &km_detected);
-		opt_hit = km_detector_add_pulse(opt, &events[i], &opt_detected);
+		for (v = 0; v < KM_VARIANT_COUNT; v++)
+			km_hit[v] = km_detector_add_pulse(km[v], &events[i],
+							  &km_detected[v]);
 		ex_hit = ex_detector_add_pulse(ex, &events[i], &ex_detected);
 		stats->pulses++;
 
-		if (km_hit != ex_hit || km_hit != opt_hit) {
+		if (km_hit[KM_BASELINE_INDEX] != ex_hit) {
 			fprintf(stderr,
-				"%s step %zu: detection differs km=%d opt=%d ex=%d\n",
-				trace_name, i, km_hit, opt_hit, ex_hit);
+				"%s step %zu: detection differs %s=%d extracted-ring=%d\n",
+				trace_name, i, km_variant_names[KM_BASELINE_INDEX],
+				km_hit[KM_BASELINE_INDEX], ex_hit);
 			goto out;
 		}
-
-		if (km_hit) {
-			stats->detections++;
-			if (cmp_sequence(&km_detected, &ex_detected) != 0 ||
-			    cmp_sequence(&km_detected, &opt_detected) != 0) {
+		for (v = 1; v < KM_VARIANT_COUNT; v++) {
+			if (km_hit[KM_BASELINE_INDEX] != km_hit[v]) {
 				fprintf(stderr,
-					"%s step %zu: detection sequence differs\n",
-					trace_name, i);
+					"%s step %zu: detection differs %s=%d %s=%d\n",
+					trace_name, i,
+					km_variant_names[KM_BASELINE_INDEX],
+					km_hit[KM_BASELINE_INDEX],
+					km_variant_names[v], km_hit[v]);
 				goto out;
 			}
 		}
 
-		if (!km_detector_snapshot(km, &km_snapshot) ||
-		    !km_detector_snapshot(opt, &opt_snapshot) ||
-		    !ex_detector_snapshot(ex, &ex_snapshot)) {
+		if (km_hit[KM_BASELINE_INDEX]) {
+			stats->detections++;
+			if (cmp_sequence(&km_detected[KM_BASELINE_INDEX],
+					 &ex_detected) != 0) {
+				fprintf(stderr,
+					"%s step %zu: detection sequence differs extracted-ring\n",
+					trace_name, i);
+				goto out;
+			}
+			for (v = 1; v < KM_VARIANT_COUNT; v++) {
+				if (cmp_sequence(&km_detected[KM_BASELINE_INDEX],
+						 &km_detected[v]) != 0) {
+					fprintf(stderr,
+						"%s step %zu: detection sequence differs %s\n",
+						trace_name, i, km_variant_names[v]);
+					goto out;
+				}
+			}
+		}
+
+		for (v = 0; v < KM_VARIANT_COUNT; v++) {
+			if (!km_detector_snapshot(km[v], &km_snapshot[v])) {
+				fprintf(stderr, "%s step %zu: snapshot overflow %s\n",
+					trace_name, i, km_variant_names[v]);
+				goto out;
+			}
+		}
+		if (!ex_detector_snapshot(ex, &ex_snapshot)) {
 			fprintf(stderr, "%s step %zu: snapshot overflow\n",
 				trace_name, i);
 			goto out;
 		}
 
-		if (cmp_snapshot(&km_snapshot, &ex_snapshot) != 0 ||
-		    cmp_snapshot(&km_snapshot, &opt_snapshot) != 0) {
-			dump_mismatch(trace_name, i, &km_snapshot, &ex_snapshot);
+		if (cmp_snapshot(&km_snapshot[KM_BASELINE_INDEX],
+				 &ex_snapshot) != 0) {
+			dump_mismatch(trace_name, i,
+				      km_variant_names[KM_BASELINE_INDEX],
+				      "extracted-ring",
+				      &km_snapshot[KM_BASELINE_INDEX],
+				      &ex_snapshot);
 			goto out;
+		}
+		for (v = 1; v < KM_VARIANT_COUNT; v++) {
+			if (cmp_snapshot(&km_snapshot[KM_BASELINE_INDEX],
+					 &km_snapshot[v]) != 0) {
+				dump_mismatch(trace_name, i,
+					      km_variant_names[KM_BASELINE_INDEX],
+					      km_variant_names[v],
+					      &km_snapshot[KM_BASELINE_INDEX],
+					      &km_snapshot[v]);
+				goto out;
+			}
 		}
 	}
 
 	ret = 0;
 
 out:
-	km_detector_destroy(km);
-	km_detector_destroy(opt);
+	for (v = 0; v < KM_VARIANT_COUNT; v++)
+		km_detector_destroy(km[v]);
 	ex_detector_destroy(ex);
 	return ret;
 }

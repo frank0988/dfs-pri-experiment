@@ -13,6 +13,13 @@ The current stage goal is equivalence, not optimization:
   that replaces the `pde_get_multiple()` call in the sequence-creation inner
   loop with incremental target-delta matching. It preserves the list backend
   and leaves the baseline entry point unchanged.
+- `km_target_skip_detector_create()` keeps the target-delta idea but replaces
+  the unpredictable `while` advance with one jump-ahead division. This isolates
+  branch-prediction cost from division cost.
+- `km_reciprocal_detector_create()` preserves the original
+  `pde_get_multiple()` control flow but replaces the hot quotient calculation
+  with a Linux-style reciprocal multiply. This tests whether division removal
+  helps without changing the matcher's branch shape.
 - `extracted_detector.c` keeps the same detector semantics with a ring-buffer
   pulse history and plain sequence storage. This is the version intended to
   evolve into algorithm experiments.
@@ -25,6 +32,16 @@ Build and run:
 ```sh
 make test
 make bench
+```
+
+`benchmark` also accepts one case name for segmented `perf` runs:
+
+```sh
+./benchmark 2000 kernel-list-model
+./benchmark 2000 kernel-list-target-match
+./benchmark 2000 kernel-list-target-skip
+./benchmark 2000 kernel-list-reciprocal
+./benchmark 2000 extracted-ring
 ```
 
 Useful files:
@@ -47,6 +64,9 @@ What this proves:
 - The linked-list target-match variant preserves the same covered behavior
   while reducing `pde_get_multiple()` division-path executions in the
   sequence-creation inner loop.
+- The target-skip and reciprocal variants preserve the same covered behavior
+  for the included traces, giving separate experiments for branch-heavy
+  target matching and division-free multiple matching.
 
 What it does not prove yet:
 
